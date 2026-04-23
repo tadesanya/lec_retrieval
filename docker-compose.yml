@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg15-latest
+    container_name: lec_retrieval_postgres
+    environment:
+      POSTGRES_DB: lec_retrieval
+      POSTGRES_USER: lec_user
+      POSTGRES_PASSWORD: lec_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lec_user -d lec_retrieval"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lec_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: lec_retrieval_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lec_network
+
+  celery_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lec_retrieval_celery_worker
+    command: celery -A ingest worker --loglevel=info --concurrency=4
+    environment:
+      PGVECTOR_DSN: postgresql://lec_user:lec_password@postgres:5432/lec_retrieval
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - /app/.venv
+    networks:
+      - lec_network
+
+  flower:
+    image: mher/flower:2.0.1
+    container_name: lec_retrieval_flower
+    command: celery --broker=redis://redis:6379/0 flower --port=5555
+    ports:
+      - "5555:5555"
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      - redis
+      - celery_worker
+    networks:
+      - lec_network
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  lec_network:
+    driver: bridge

@@ -19,6 +19,32 @@ Build a retrieval system that actually scales — not just a RAG demo.
 - Cost per 1,000 queries projected
 
 
+# Running
+Create a `.env` file and add the following env variables:
+```bash
+# PostgreSQL Vector Database
+PGVECTOR_DSN=postgresql://lec_user:lec_password@postgres:5432/lec_retrieval
+
+# Redis for Celery Broker
+REDIS_URL=redis://redis:6379/0
+
+# For local development (outside Docker):
+# PGVECTOR_DSN=postgresql://lec_user:lec_password@localhost:5432/lec_retrieval
+# REDIS_URL=redis://localhost:6379/0
+```
+
+Run the program by:
+```bash 
+# Start all services
+docker-compose up -d
+
+# Queue documents (non-blocking, returns immediately)
+python -c "from ingest import ingest_directory; ingest_directory('./documents')"
+
+# Monitor tasks at http://localhost:5555 (Flower UI)
+```
+
+
 # Results
 
 ### Chunking Strategy:

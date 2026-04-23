@@ -9,13 +9,28 @@ from sentence_transformers import SentenceTransformer
 from rank_bm25 import BM25Okapi
 from tqdm import tqdm
 import numpy as np
+from celery import Celery
 
 load_dotenv()
 DB_DSN = os.getenv("PGVECTOR_DSN")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 CHUNK_SIZE  = 512      # tokens (approx chars/4)
 CHUNK_OVERLAP = 64
 EMBED_DIM   = 384
+
+# Celery app configuration
+celery_app = Celery(__name__)
+celery_app.conf.update(
+    broker_url=REDIS_URL,
+    result_backend=REDIS_URL,
+    task_serializer='json',
+    accept_content=['json'],
+    result_serializer='json',
+    timezone='UTC',
+    enable_utc=True,
+    task_track_started=True,
+)
 
 # schema definition with vector extension and appropriate indexes for efficient retrieval
 SCHEMA = """
@@ -109,53 +124,55 @@ def sha256(data: bytes | str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 # incremental ingest
-def ingest_directory(directory: str, metadata: dict = None):
-    model = SentenceTransformer(EMBED_MODEL)
-    conn  = get_conn()
-    metadata = metadata or {}
-
-    paths = list(Path(directory).rglob("*"))
-    paths = [p for p in paths if p.is_file() and p.suffix.lower()
-             in {".pdf", ".txt", ".csv", ".md"}]
-
-    skipped = embedded = 0
-
-    for path in tqdm(paths, desc="Ingesting"):
-        raw   = path.read_bytes()
-        dhash = sha256(raw)
-
-        # ── doc-level dedup ──
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM doc_registry WHERE doc_hash=%s", (dhash,))
-            if cur.fetchone():
-                skipped += 1
-                continue
-
-        text   = extract_text(path)
+@celery_app.task(bind=True, name='ingest.process_document')
+def process_document(self, file_path: str, metadata: dict = None):
+    """
+    Celery task: process a single document asynchronously.
+    Extracts text, creates chunks, embeds, and stores in DB.
+    """
+    try:
+        metadata = metadata or {}
+        path = Path(file_path)
+        
+        # Extract text
+        text = extract_text(path)
         chunks = sentence_aware_chunks(text)
-
-        # batch embed only cache-misses at chunk level
-        chunk_hashes  = [sha256(c) for c in chunks]
+        
+        if not chunks:
+            return {"status": "skipped", "path": file_path, "reason": "no chunks"}
+        
+        # Initialize embedding model in worker
+        model = SentenceTransformer(EMBED_MODEL)
+        
+        # Hash chunks
+        chunk_hashes = [sha256(c) for c in chunks]
+        
+        # Check for existing chunks
+        conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT chunk_hash FROM doc_chunks WHERE chunk_hash = ANY(%s)",
                 (chunk_hashes,)
             )
             existing = {r[0] for r in cur.fetchall()}
-
-        new_idx   = [i for i, h in enumerate(chunk_hashes) if h not in existing]
+        
+        new_idx = [i for i, h in enumerate(chunk_hashes) if h not in existing]
         new_texts = [chunks[i] for i in new_idx]
-
+        
+        # Embed only new chunks
         if new_texts:
             embeddings = model.encode(new_texts, batch_size=64,
                                       show_progress_bar=False,
                                       normalize_embeddings=True)
         else:
             embeddings = []
-
+        
         emb_map = {chunk_hashes[new_idx[i]]: embeddings[i]
                    for i in range(len(new_idx))}
-
+        
+        # Store in database
+        doc_hash = sha256(path.read_bytes())
+        
         with conn.cursor() as cur:
             for i, (chunk, chash) in enumerate(zip(chunks, chunk_hashes)):
                 if chash in existing:
@@ -168,15 +185,61 @@ def ingest_directory(directory: str, metadata: dict = None):
                         (doc_hash, chunk_hash, source, chunk_index, content, embedding, metadata)
                     VALUES (%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (chunk_hash) DO NOTHING
-                """, (dhash, chash, str(path), i, chunk, emb, json.dumps(meta)))
-
+                """, (doc_hash, chash, str(path), i, chunk, emb, json.dumps(meta)))
+            
             cur.execute("""
                 INSERT INTO doc_registry (doc_hash, source)
                 VALUES (%s,%s) ON CONFLICT DO NOTHING
-            """, (dhash, str(path)))
-
+            """, (doc_hash, str(path)))
+        
         conn.commit()
-        embedded += 1
+        conn.close()
+        
+        return {
+            "status": "success",
+            "path": file_path,
+            "chunks": len(chunks),
+            "new_chunks": len(new_idx)
+        }
+    
+    except Exception as exc:
+        conn.close()
+        raise self.retry(exc=exc, countdown=5, max_retries=3)
 
+
+def ingest_directory(directory: str, metadata: dict = None):
+    """
+    Queue documents for asynchronous processing via Celery.
+    Returns immediately after queuing all tasks.
+    """
+    metadata = metadata or {}
+    
+    paths = list(Path(directory).rglob("*"))
+    paths = [p for p in paths if p.is_file() and p.suffix.lower()
+             in {".pdf", ".txt", ".csv", ".md"}]
+    
+    conn = get_conn()
+    queued = skipped = 0
+    task_ids = []
+    
+    for path in paths:
+        raw = path.read_bytes()
+        dhash = sha256(raw)
+        
+        # ── doc-level dedup ──
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM doc_registry WHERE doc_hash=%s", (dhash,))
+            if cur.fetchone():
+                skipped += 1
+                continue
+        
+        # Queue task instead of processing synchronously
+        task = process_document.delay(str(path), metadata)
+        task_ids.append(task.id)
+        queued += 1
+    
     conn.close()
-    print(f"Done — {embedded} new docs embedded, {skipped} unchanged docs skipped.")
+    
+    print(f"Queued {queued} documents for processing ({skipped} unchanged docs skipped).")
+    print(f"Task IDs: {task_ids[:5]}{'...' if len(task_ids) > 5 else ''}")
+    return task_ids

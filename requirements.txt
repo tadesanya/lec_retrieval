@@ -9,3 +9,7 @@ python-multipart==0.0.9
 pydantic==2.7.1
 numpy==1.26.4
 tqdm==4.66.4
+celery==5.3.4
+redis==5.0.1
+python-dotenv==1.0.0
+flower==2.0.1
