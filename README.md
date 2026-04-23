@@ -123,3 +123,17 @@ _embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 ```
 
+
+### Projected cost per 1000 queries on cloud infrastructure
+From my initial results
+```
+390ms per query × 1,000 queries = 390 seconds = ~6.5 hours of compute
+```
+
+| Hardware | Est. hourly cost | Per 1,000 queries |
+|---|---|---|
+| AWS EC2 t3.medium (CPU) | $0.0416/hr | **~$0.27** |
+| AWS EC2 c6i.xlarge (CPU, faster) | $0.17/hr | **~$1.10** |
+| AWS EC2 g4dn.xlarge (GPU) | $0.526/hr | **~$0.09** ← rerank drops to ~50ms |
+
+
